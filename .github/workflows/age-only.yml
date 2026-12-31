@@ -1,0 +1,51 @@
+name: Ana Clara real age backup test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  age:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Prepare disposable Linux and PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/anaclara-v21"
+          cd "$RUNNER_TEMP/anaclara-v21"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq age
+          docker pull --platform linux/amd64 postgres:16
+          docker image inspect --format '{{.Id}}' postgres:16 > pg-id.txt
+      - name: Real age encrypted PostgreSQL backup and restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/anaclara-v21"
+          lab="$(mktemp -d "$RUNNER_TEMP/anaclara-age.XXXXXXXX")"
+          name="anaclara-age-$(openssl rand -hex 8)"
+          cleanup(){ docker rm -fv "$name" >/dev/null 2>&1 || true; rm -rf "$lab"; }
+          trap cleanup EXIT
+          pg="$(cat pg-id.txt)"
+          age --version
+          docker run -d --pull never --network none --name "$name" -e POSTGRES_USER=lab -e POSTGRES_DB=source -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" "$pg" >/dev/null
+          for i in {1..60}; do docker exec "$name" pg_isready -U lab -d source >/dev/null 2>&1 && break; sleep 2; done
+          docker exec "$name" psql -X -v ON_ERROR_STOP=1 -U lab -d source -c "CREATE TABLE synthetic_message(id integer PRIMARY KEY, body text NOT NULL); INSERT INTO synthetic_message VALUES (1,'anaclara-v21-synthetic-only'),(2,'restore-verification');" >/dev/null
+          docker exec "$name" pg_dump -U lab -d source --format=custom > "$lab/backup.dump"
+          age-keygen -o "$lab/identity" > /dev/null 2>&1
+          age -r "$(age-keygen -y "$lab/identity")" -o "$lab/backup.age" "$lab/backup.dump"
+          if cmp -s "$lab/backup.dump" "$lab/backup.age"; then exit 1; fi
+          age -d -i "$lab/identity" -o "$lab/restored.dump" "$lab/backup.age"
+          cmp "$lab/backup.dump" "$lab/restored.dump"
+          head -c -1 "$lab/backup.age" > "$lab/tampered.age"
+          if age -d -i "$lab/identity" -o "$lab/rejected.dump" "$lab/tampered.age" >/dev/null 2>&1; then echo 'FAIL: tampered backup accepted'; exit 1; fi
+          age-keygen -o "$lab/other-identity" >/dev/null 2>&1
+          if age -d -i "$lab/other-identity" -o "$lab/wrong.dump" "$lab/backup.age" >/dev/null 2>&1; then echo 'FAIL: wrong identity accepted'; exit 1; fi
+          docker exec "$name" createdb -U lab restored
+          docker exec -i "$name" pg_restore -U lab -d restored --exit-on-error < "$lab/restored.dump"
+          for db in source restored; do docker exec "$name" psql -X -v ON_ERROR_STOP=1 -U lab -d "$db" -Atc "SELECT id,body FROM synthetic_message ORDER BY id" > "$lab/$db.rows"; done
+          cmp "$lab/source.rows" "$lab/restored.rows"
+          test "$(wc -l < "$lab/restored.rows")" -eq 2
+          echo 'PASS: real age ciphertext roundtrip, wrong identity and tamper rejection, real PostgreSQL restore with matching synthetic rows'
