@@ -1,0 +1,69 @@
+name: Ana Clara V21 isolated rollback
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  v21:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Input verification and local Docker
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.ANACLARA_V21_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = faabio3131/anaclara-v21-ci-20261231
+          test -n "$GH_TOKEN" || { echo 'Scoped read-only release token missing'; exit 1; }
+          test "$(gh repo view faabio3131/anaclara-v21-lab-20261231 --json visibility --jq .visibility)" = PRIVATE
+          mkdir -p "$RUNNER_TEMP/anaclara-v21"
+          cd "$RUNNER_TEMP/anaclara-v21"
+          gh release download v21-inputs --repo faabio3131/anaclara-v21-lab-20261231 --pattern 'AnaClara*'
+          printf '%s\n' '476119362eb9ffd5f9ea923b128d2ec155608c5a673b8574ec513869e92054bf  AnaClara_V20_20261230_204517.tar' 'fe0a74c42b3462dc03c8481ee350131de865c99f993268565ae199c272f8d770  AnaClara_Evolution_RC2_lab_amd64.tar.zst' 'af982385e24ad1bb1bdf621b8e4ce7c4f3b8f05c511f535f4ed8acc835dcc228  AnaClara_V21_Ensaio_Docker_Preparado.zip' | sha256sum --check
+          unzip -q AnaClara_V21_Ensaio_Docker_Preparado.zip
+          bash -n rollback_docker_lab.sh
+          test -z "${DOCKER_HOST:-}" && test -z "${DOCKER_CONTEXT:-}"
+          docker --host unix:///var/run/docker.sock info --format '{{.OSType}}'
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq age zstd
+          docker pull --platform linux/amd64 postgres:16
+          docker image inspect --format '{{.Id}}' postgres:16 > pg-id.txt
+          echo 'PASS: input hashes and disposable Linux Docker'
+      - name: Real age encrypted PostgreSQL backup and restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/anaclara-v21"
+          lab="$(mktemp -d "$RUNNER_TEMP/anaclara-age.XXXXXXXX")"
+          name="anaclara-age-$(openssl rand -hex 8)"
+          cleanup(){ docker rm -fv "$name" >/dev/null 2>&1 || true; rm -rf "$lab"; }
+          trap cleanup EXIT
+          pg="$(cat pg-id.txt)"
+          age --version
+          docker run -d --pull never --network none --name "$name" -e POSTGRES_USER=lab -e POSTGRES_DB=source -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" "$pg" >/dev/null
+          for i in {1..60}; do docker exec "$name" pg_isready -U lab -d source >/dev/null 2>&1 && break; sleep 2; done
+          docker exec "$name" psql -X -v ON_ERROR_STOP=1 -U lab -d source -c "CREATE TABLE synthetic_message(id integer PRIMARY KEY, body text NOT NULL); INSERT INTO synthetic_message VALUES (1,'anaclara-v21-synthetic-only'),(2,'restore-verification');" >/dev/null
+          docker exec "$name" pg_dump -U lab -d source --format=custom > "$lab/backup.dump"
+          age-keygen -o "$lab/identity" > /dev/null 2>&1
+          age -r "$(age-keygen -y "$lab/identity")" -o "$lab/backup.age" "$lab/backup.dump"
+          if cmp -s "$lab/backup.dump" "$lab/backup.age"; then exit 1; fi
+          age -d -i "$lab/identity" -o "$lab/restored.dump" "$lab/backup.age"
+          cmp "$lab/backup.dump" "$lab/restored.dump"
+          head -c -1 "$lab/backup.age" > "$lab/tampered.age"
+          if age -d -i "$lab/identity" -o "$lab/rejected.dump" "$lab/tampered.age" >/dev/null 2>&1; then echo 'FAIL: tampered backup accepted'; exit 1; fi
+          age-keygen -o "$lab/other-identity" >/dev/null 2>&1
+          if age -d -i "$lab/other-identity" -o "$lab/wrong.dump" "$lab/backup.age" >/dev/null 2>&1; then echo 'FAIL: wrong identity accepted'; exit 1; fi
+          docker exec "$name" createdb -U lab restored
+          docker exec -i "$name" pg_restore -U lab -d restored --exit-on-error < "$lab/restored.dump"
+          for db in source restored; do docker exec "$name" psql -X -v ON_ERROR_STOP=1 -U lab -d "$db" -Atc "SELECT id,body FROM synthetic_message ORDER BY id" > "$lab/$db.rows"; done
+          cmp "$lab/source.rows" "$lab/restored.rows"
+          test "$(wc -l < "$lab/restored.rows")" -eq 2
+          echo 'PASS: real age ciphertext roundtrip, wrong identity and tamper rejection, real PostgreSQL restore with matching synthetic rows'
+      - name: V21 Docker original RC2 rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/anaclara-v21"
+          ANACLARA_LAB_ONLY=YES bash rollback_docker_lab.sh AnaClara_V20_20261230_204517.tar AnaClara_Evolution_RC2_lab_amd64.tar.zst "$(cat pg-id.txt)"
