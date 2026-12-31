@@ -11,15 +11,19 @@ jobs:
       - name: Input verification and local Docker
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.ANACLARA_V21_READ_TOKEN }}
+          V20_URL: ${{ secrets.ANACLARA_V20_URL }}
+          RC2_URL: ${{ secrets.ANACLARA_RC2_URL }}
+          V21_URL: ${{ secrets.ANACLARA_V21_URL }}
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = faabio3131/anaclara-v21-ci-20261231
-          test -n "$GH_TOKEN" || { echo 'Scoped read-only release token missing'; exit 1; }
-          test "$(gh repo view faabio3131/anaclara-v21-lab-20261231 --json visibility --jq .visibility)" = PRIVATE
+          test -n "$V20_URL" && test -n "$RC2_URL" && test -n "$V21_URL" || { echo 'Temporary private download links missing'; exit 1; }
           mkdir -p "$RUNNER_TEMP/anaclara-v21"
           cd "$RUNNER_TEMP/anaclara-v21"
-          gh release download v21-inputs --repo faabio3131/anaclara-v21-lab-20261231 --pattern 'AnaClara*'
+          curl --fail --silent --location --output AnaClara_V20_20261230_204517.tar "$V20_URL" || { echo 'V20 private download failed'; exit 1; }
+          curl --fail --silent --location --output AnaClara_Evolution_RC2_lab_amd64.tar.zst "$RC2_URL" || { echo 'RC2 private download failed'; exit 1; }
+          curl --fail --silent --location --output AnaClara_V21_Ensaio_Docker_Preparado.zip "$V21_URL" || { echo 'V21 package private download failed'; exit 1; }
+          unset V20_URL RC2_URL V21_URL
           printf '%s\n' '476119362eb9ffd5f9ea923b128d2ec155608c5a673b8574ec513869e92054bf  AnaClara_V20_20261230_204517.tar' 'fe0a74c42b3462dc03c8481ee350131de865c99f993268565ae199c272f8d770  AnaClara_Evolution_RC2_lab_amd64.tar.zst' 'af982385e24ad1bb1bdf621b8e4ce7c4f3b8f05c511f535f4ed8acc835dcc228  AnaClara_V21_Ensaio_Docker_Preparado.zip' | sha256sum --check
           unzip -q AnaClara_V21_Ensaio_Docker_Preparado.zip
           bash -n rollback_docker_lab.sh
